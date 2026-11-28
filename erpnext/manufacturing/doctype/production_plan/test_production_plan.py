@@ -2958,6 +2958,107 @@ class TestProductionPlan(ERPNextTestSuite):
 		self.assertEqual([row.planned_qty for row in plan.po_items], [40, 40])
 		plan.submit()
 
+	def test_combined_bundle_components_are_planned_per_sales_order_line(self):
+		bundle_item, components = make_manufactured_bundle("_Test PP Bundle Combine Lines")
+		sales_orders = [make_sales_order(item_code=bundle_item, qty=10) for _ in range(2)]
+		make_plan_from_sales_orders(sales_orders, combine_items=1).submit()
+
+		self.assertEqual(
+			[
+				frappe.db.get_value("Sales Order Item", sales_order.items[0].name, "production_plan_qty")
+				for sales_order in sales_orders
+			],
+			[10, 10],
+		)
+		self.assertFalse(make_plan_from_sales_orders(sales_orders, combine_items=1).po_items)
+
+	def test_consolidated_bundle_components_cannot_exceed_sales_order_qty(self):
+		bundle_item, components = make_manufactured_bundle("_Test PP Bundle Combine Exceed")
+		sales_order = make_sales_order(item_code=bundle_item, qty=10)
+		consolidated_plan = make_plan_from_sales_orders([sales_order], combine_items=1)
+		consolidated_plan.insert()
+
+		first_plan = make_plan_from_sales_orders([sales_order])
+		for row in first_plan.po_items:
+			row.planned_qty = 4
+		first_plan.submit()
+
+		self.assertRaisesRegex(
+			frappe.ValidationError, "Only 16.0 .* is left to plan", consolidated_plan.submit
+		)
+
+	def test_consolidated_bundle_component_next_to_its_own_line_cannot_exceed_sales_order_qty(self):
+		bundle_item, components = make_manufactured_bundle("_Test PP Bundle Combine Mixed")
+		bundle_order = make_sales_order(item_code=bundle_item, qty=10)
+		sales_orders = [make_sales_order(item_code=components[0], qty=5), bundle_order]
+		consolidated_plan = make_plan_from_sales_orders(sales_orders, combine_items=1)
+		# only the row combining component A of both lines goes over
+		for row in consolidated_plan.po_items:
+			if row.item_code == components[1]:
+				row.planned_qty = 16
+		consolidated_plan.insert()
+
+		first_plan = make_plan_from_sales_orders([bundle_order])
+		for row in first_plan.po_items:
+			row.planned_qty = 4
+		first_plan.submit()
+
+		self.assertRaisesRegex(
+			frappe.ValidationError, "Only 16.0 .* is left to plan", consolidated_plan.submit
+		)
+
+	def test_consolidated_bundle_plan_saved_before_item_references_submits(self):
+		bundle_item, components = make_manufactured_bundle("_Test PP Bundle Combine Old")
+		sales_order = make_sales_order(item_code=bundle_item, qty=10)
+		plan = make_plan_from_sales_orders([sales_order], combine_items=1)
+		# older plans pointed every component reference at the bundle's Sales Order line
+		for row in plan.po_items:
+			row.item_reference = None
+		for row in plan.prod_plan_references:
+			row.item_reference = sales_order.items[0].name
+		plan.insert()
+		plan.submit()
+
+	def test_combined_bundle_work_orders_add_up_per_sales_order_line(self):
+		bundle_item, components = make_manufactured_bundle("_Test PP Bundle Combined WO")
+		sales_orders = [make_sales_order(item_code=components[0], qty=5)]
+		sales_orders += [make_sales_order(item_code=bundle_item, qty=10) for _ in range(2)]
+		plan = make_plan_from_sales_orders(sales_orders, combine_items=1)
+		plan.submit()
+		plan.make_work_order()
+		for name in frappe.get_all("Work Order", {"production_plan": plan.name}, pluck="name"):
+			work_order = frappe.get_doc("Work Order", name)
+			work_order.wip_warehouse = "Work In Progress - _TC"
+			work_order.submit()
+
+		self.assertEqual(
+			[
+				frappe.db.get_value("Sales Order Item", sales_order.items[0].name, "work_order_qty")
+				for sales_order in sales_orders
+			],
+			[5, 10, 10],
+		)
+
+	def test_sub_assembly_work_order_of_combined_plan_submits(self):
+		rm_item = make_item("_Test PP Combined Sub RM", {"is_stock_item": 1}).name
+		sub_item = make_item("_Test PP Combined Sub SA", {"is_stock_item": 1}).name
+		fg_item = make_item("_Test PP Combined Sub FG", {"is_stock_item": 1}).name
+		make_bom(item=sub_item, raw_materials=[rm_item], currency="INR")
+		make_bom(item=fg_item, raw_materials=[sub_item], currency="INR")
+		sales_orders = [make_sales_order(item_code=fg_item, qty=5) for _ in range(2)]
+
+		plan = make_plan_from_sales_orders(sales_orders, combine_items=1)
+		plan.sub_assembly_warehouse = "_Test Warehouse - _TC"
+		plan.get_sub_assembly_items()
+		plan.submit()
+		plan.make_work_order()
+
+		work_order = frappe.get_doc(
+			"Work Order", {"production_plan": plan.name, "production_item": sub_item, "docstatus": 0}
+		)
+		work_order.wip_warehouse = "Work In Progress - _TC"
+		work_order.submit()
+
 	def test_planned_qty_of_bundle_component_on_two_rows(self):
 		rm_item = make_item("_Test PP Bundle Twice RM", {"is_stock_item": 1}).name
 		component = make_item("_Test PP Bundle Twice A", {"is_stock_item": 1}).name
@@ -3480,6 +3581,81 @@ class TestProductionPlan(ERPNextTestSuite):
 		plan.submit()
 
 		self.assertEqual(plan.po_items[0].planned_qty, 12)
+
+	def test_older_combined_bundle_plan_leaves_component_qty_unknown(self):
+		bundle_item, components = make_manufactured_bundle("_Test PP Bundle Older Combine")
+		sales_order = make_sales_order(item_code=bundle_item, qty=10)
+		bundle_line = sales_order.items[0].name
+		older_plan = make_plan_from_sales_orders([sales_order], combine_items=1)
+		# older plans pointed every component reference at the bundle's Sales Order line
+		for row in older_plan.po_items:
+			row.item_reference = None
+			row.planned_qty = 15
+		for row in older_plan.prod_plan_references:
+			row.item_reference = bundle_line
+		older_plan.submit()
+
+		plan = make_plan_from_sales_orders([sales_order])
+		self.assertEqual(sorted(row.item_code for row in plan.po_items), sorted(components))
+		for row in plan.po_items:
+			row.planned_qty = 5
+		plan.submit()
+
+	def test_consolidated_plan_combined_again_keeps_its_sales_orders(self):
+		item = "Test Production Item 1"
+		for older_plan in (False, True):
+			sales_orders = [make_sales_order(item_code=item, qty=10) for _ in range(2)]
+			plan = make_plan_from_sales_orders(sales_orders, combine_items=1)
+			if older_plan:
+				# older plans pointed references at the first Sales Order line
+				plan.po_items[0].item_reference = None
+				for row in plan.prod_plan_references:
+					row.item_reference = sales_orders[0].items[0].name
+			plan.combine_so_items()
+			plan.combine_so_items()
+			plan.submit()
+
+			self.assertEqual(
+				[
+					frappe.db.get_value("Sales Order Item", order.items[0].name, "production_plan_qty")
+					for order in sales_orders
+				],
+				[10, 10],
+			)
+
+	def test_combined_plan_fetched_again_plans_only_its_sales_orders(self):
+		item = "Test Production Item 1"
+		old_order, new_order = (make_sales_order(item_code=item, qty=10) for _ in range(2))
+		plan = make_plan_from_sales_orders([old_order], combine_items=1)
+		plan.set("sales_orders", [{"sales_order": new_order.name}])
+		plan.get_items()
+		plan.submit()
+
+		self.assertEqual([row.sales_order for row in plan.prod_plan_references], [new_order.name])
+		self.assertEqual(
+			frappe.db.get_value("Sales Order Item", new_order.items[0].name, "production_plan_qty"), 10
+		)
+
+	def test_combined_plan_cannot_submit_closed_sales_order_row(self):
+		from erpnext.controllers.item_close import update_closed_status
+
+		item = "Test Production Item 1"
+		sales_orders = [
+			make_sales_order(item_code=item, qty=5),
+			make_sales_order(
+				item_list=[
+					{"item_code": item, "qty": 5, "rate": 100},
+					{"item_code": "Subassembly Item 1", "qty": 7, "rate": 100},
+				]
+			),
+		]
+		plan = make_plan_from_sales_orders(sales_orders, combine_items=1)
+		plan.set("po_items", [row for row in plan.po_items if row.item_code == item])
+		plan.insert()
+		update_closed_status("Sales Order", sales_orders[1].name, [sales_orders[1].items[0].name], 1)
+		self.assertRaisesRegex(
+			frappe.ValidationError, f"Sales Order {sales_orders[1].name} is closed", plan.submit
+		)
 
 	def test_production_plan_pending_qty_independent_items(self):
 		"Test Prod Plan impact if items are added independently (no from SO or MR)."

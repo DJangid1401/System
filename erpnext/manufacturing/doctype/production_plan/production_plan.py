@@ -5,7 +5,6 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import cint, flt
 
 from erpnext.manufacturing.doctype.bom.bom import validate_production_bom
@@ -390,13 +389,8 @@ class ProductionPlan(Document):
 
 	def get_allocated_references(self):
 		"""Combined references with the qty this plan's consolidated rows give each."""
-		planned_qty = {}
-		for row in self.po_items:
-			if not row.sales_order:
-				key = (self.name, row.sales_order_item)
-				planned_qty[key] = planned_qty.get(key, 0) + flt(row.planned_qty)
-
-		return allocate_reference_qty(self.prod_plan_references, planned_qty)
+		rows = [row for row in self.po_items if not row.sales_order]
+		return allocate_reference_qty(self.prod_plan_references, *group_planned_qty_by_item_reference(rows))
 
 	def validate_sales_order_planned_qty(self):
 		planned_qty = self.get_so_item_planned_qty()
@@ -423,11 +417,7 @@ class ProductionPlan(Document):
 				throw_sales_order_qty_exceeded(qty, row.stock_uom, row.item_code, sales_order, unplanned_qty)
 
 	def validate_bundle_component_planned_qty(self):
-		planned_qty = {}
-		for row in self.po_items:
-			if row.sales_order and row.sales_order_item and row.product_bundle_item:
-				key = (row.sales_order, row.sales_order_item, row.item_code)
-				planned_qty[key] = planned_qty.get(key, 0) + flt(row.planned_qty)
+		planned_qty = self.get_bundle_component_planned_qty()
 		if not planned_qty:
 			return
 
@@ -477,6 +467,20 @@ class ProductionPlan(Document):
 		)
 		return {row.name: row for row in rows}
 
+	def get_bundle_component_planned_qty(self):
+		"""Planned qty per Sales Order line and product bundle component."""
+		planned_qty = {}
+		for row in self.po_items:
+			if row.sales_order and row.sales_order_item and row.product_bundle_item:
+				key = (row.sales_order, row.sales_order_item, row.item_code)
+				planned_qty[key] = planned_qty.get(key, 0) + flt(row.planned_qty)
+
+		for row in self.get_consolidated_planned_qty(bundle_lines=True):
+			key = (row.sales_order, row.sales_order_item, row.item_code)
+			planned_qty[key] = planned_qty.get(key, 0) + row.qty
+
+		return planned_qty
+
 	def get_so_item_planned_qty(self):
 		"""Planned qty per Sales Order line, excluding product bundle components."""
 		planned_qty = {}
@@ -491,18 +495,25 @@ class ProductionPlan(Document):
 
 		return planned_qty
 
-	def get_consolidated_planned_qty(self):
-		"""Planned qty of consolidated rows allotted to their Sales Order lines, excluding product bundle lines."""
-		allotted = [row for row in self.get_allocated_references() if row.qty > 0]
+	def get_consolidated_planned_qty(self, bundle_lines=False):
+		"""Planned qty of consolidated rows allotted to their Sales Order lines, of product bundle lines or of other lines."""
+		# components of older plans share one item reference, so they cannot be told apart
+		rows = [
+			row for row in self.po_items if not row.sales_order and (row.item_reference or not bundle_lines)
+		]
+		allotted = allocate_reference_qty(
+			self.prod_plan_references, *group_planned_qty_by_item_reference(rows)
+		)
+		allotted = [row for row in allotted if row.qty > 0]
 		if not allotted:
 			return []
 
-		bundle_lines = frappe.get_all(
+		packed_lines = frappe.get_all(
 			"Packed Item",
 			filters={"parent_detail_docname": ("in", [row.sales_order_item for row in allotted])},
 			pluck="parent_detail_docname",
 		)
-		return [row for row in allotted if row.sales_order_item not in bundle_lines]
+		return [row for row in allotted if (row.sales_order_item in packed_lines) == bundle_lines]
 
 	def on_submit(self):
 		self.update_bin_qty()
@@ -591,8 +602,14 @@ class ProductionPlan(Document):
 			group_by="sales_order, sales_order_item",
 		)
 
-		data += get_planned_qty_of_references(sales_orders)
-		data += get_planned_bundle_qty(sales_orders)
+		bundle_qty = get_planned_bundle_qty(sales_orders)
+		bundle_lines = {row.sales_order_item for row in bundle_qty}
+		data += [
+			row
+			for row in get_planned_qty_of_references(sales_orders)
+			if row.sales_order_item not in bundle_lines
+		]
+		data += bundle_qty
 
 		for row in data:
 			key = (row.sales_order, row.sales_order_item)
@@ -819,10 +836,10 @@ def get_planned_qty_of_references(sales_orders):
 		.where(reference.parent.isin(plans))
 		.orderby(reference.idx)
 	).run(as_dict=True)
-	return allocate_reference_qty(references, get_planned_qty_by_order_row(plans))
+	return allocate_reference_qty(references, *get_planned_qty_by_item_reference(plans))
 
 
-def allocate_reference_qty(references, planned_qty):
+def allocate_reference_qty(references, planned_qty, item_codes):
 	"""Split the planned qty of each combined row over its references, in order.
 	Qty above the references goes to the row's own line, its first reference."""
 	allocated = []
@@ -831,7 +848,12 @@ def allocate_reference_qty(references, planned_qty):
 		key = (row.parent, row.item_reference)
 		qty = min(flt(row.qty), max(planned_qty.get(key, 0), 0))
 		planned_qty[key] = planned_qty.get(key, 0) - qty
-		line = frappe._dict(sales_order=row.sales_order, sales_order_item=row.sales_order_item, qty=qty)
+		line = frappe._dict(
+			sales_order=row.sales_order,
+			sales_order_item=row.sales_order_item,
+			item_code=item_codes.get(key),
+			qty=qty,
+		)
 		allocated.append(line)
 		own_line.setdefault(key, line)
 
@@ -853,13 +875,23 @@ def get_plans_with_references(sales_orders):
 	).run(pluck=True)
 
 
-def get_planned_qty_by_order_row(plans):
-	"""Planned qty of consolidated rows, which have no Sales Order of their own."""
-	plan_item = frappe.qb.DocType("Production Plan Item")
-	rows = (
-		frappe.qb.from_(plan_item)
-		.select(plan_item.parent, plan_item.sales_order_item, Sum(plan_item.planned_qty).as_("qty"))
-		.where(plan_item.parent.isin(plans) & (IfNull(plan_item.sales_order, "") == ""))
-		.groupby(plan_item.parent, plan_item.sales_order_item)
-	).run(as_dict=True)
-	return {(row.parent, row.sales_order_item): flt(row.qty) for row in rows}
+def get_planned_qty_by_item_reference(plans):
+	"""Planned qty and item of the consolidated rows of plans, which have no Sales Order of their own."""
+	rows = frappe.get_all(
+		"Production Plan Item",
+		filters={"parent": ("in", plans), "sales_order": ("is", "not set")},
+		fields=["parent", "item_reference", "sales_order_item", "item_code", "planned_qty"],
+	)
+	return group_planned_qty_by_item_reference(rows)
+
+
+def group_planned_qty_by_item_reference(rows):
+	"""Planned qty and item of plan rows per plan and item reference; older plans point by Sales Order Item."""
+	planned_qty, item_codes = {}, {}
+	for row in rows:
+		key = (row.parent, row.item_reference or row.sales_order_item)
+		planned_qty[key] = planned_qty.get(key, 0) + flt(row.planned_qty)
+		# components of an older bundle plan share one key, so its item is unknown
+		item_code = item_codes.get(key, row.item_code)
+		item_codes[key] = row.item_code if item_code == row.item_code else None
+	return planned_qty, item_codes
