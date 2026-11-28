@@ -473,11 +473,12 @@ class ManufactureStockEntry(BaseManufactureStockEntry):
 		return bool(self.wo_doc) and not self.wo_doc.track_semi_finished_goods
 
 	def get_bom_component_qty(self, bom_item):
-		"""Qty a BOM item must have: a whole-number item's share of the running total at the BOM qty."""
+		"""Qty a BOM item must have: a whole-number item's share of the running total at the BOM qty,
+		or what rounding left in WIP for the entry that uses up the transferred material."""
 		is_whole_number = cint(frappe.get_cached_value("UOM", bom_item.stock_uom, "must_be_whole_number"))
 		required_items = (
 			[row for row in self.wo_doc.required_items if row.item_code == bom_item.item_code]
-			if self.takes_running_total_share and is_whole_number
+			if self.takes_running_total_share and (is_whole_number or self.uses_up_transferred_material)
 			else []
 		)
 		required_qty = sum(flt(row.required_qty) for row in required_items)
@@ -736,21 +737,104 @@ class ManufactureStockEntry(BaseManufactureStockEntry):
 	def get_wo_raw_material_qty(self, row, qty_per_unit=None):
 		"""For a whole number UOM, round up the running total of the order's Manufacture entries
 		and take what earlier entries did not consume, so partial entries do not consume a whole unit each.
-		Never more than this entry's own share: a shortfall of earlier entries is not taken."""
+		Never more than this entry's own share: a shortfall of earlier entries is not taken.
+		The entry that uses up the transferred material takes what rounding left of it in WIP."""
 		if qty_per_unit is None:
 			qty_per_unit = row.required_qty / self.wo_doc.qty
-		fg_completed_qty = flt(self.doc.fg_completed_qty)
 		entry_qty = self.get_wo_raw_material_entry_qty(row, qty_per_unit)
-		is_whole_number = cint(frappe.get_cached_value("UOM", row.stock_uom, "must_be_whole_number"))
-		if self.doc.purpose != "Manufacture" or not is_whole_number:
+		if self.doc.purpose != "Manufacture":
 			return entry_qty
 
-		done_qty = flt(self.wo_doc.produced_qty) + flt(self.wo_doc.process_loss_qty)
-		total_qty = ceil_qty_if_uom_has_whole_number(
-			qty_per_unit * (done_qty + fg_completed_qty), row.stock_uom
-		)
+		is_whole_number = cint(frappe.get_cached_value("UOM", row.stock_uom, "must_be_whole_number"))
+		if not is_whole_number:
+			return (
+				self.get_wip_raw_material_qty(row, qty_per_unit, entry_qty)
+				if self.uses_up_transferred_material
+				else entry_qty
+			)
+
+		total_qty = ceil_qty_if_uom_has_whole_number(qty_per_unit * self.wo_done_qty, row.stock_uom)
 		consumed_qty = flt(row.consumed_qty) - flt(row.returned_qty)
 		return min(max(ceil(flt(total_qty - consumed_qty, 9)), 0), entry_qty)
+
+	def get_wip_raw_material_qty(self, row, qty_per_unit, entry_qty):
+		"""What partial entries left in WIP, when it is exactly what rounding each entry's share
+		leaves. A shortage, an excess transfer, an edited entry or a material on several rows keeps the share."""
+		# transfers of a material on several rows are split over its rows
+		if sum(d.item_code == row.item_code for d in self.wo_doc.required_items) > 1:
+			return entry_qty
+
+		precision = frappe.get_precision("Stock Entry Detail", "transfer_qty")
+		wip_qty = flt(row.transferred_qty) - flt(row.consumed_qty)
+		rounded_wip_qty = self.get_rounded_wip_qty(row.item_code, qty_per_unit)
+		if flt(wip_qty, precision) != flt(rounded_wip_qty, precision):
+			return entry_qty
+
+		return max(flt(wip_qty, precision), 0)
+
+	def get_rounded_wip_qty(self, item_code, qty_per_unit):
+		"""What the order's entries that move the material leave in WIP, each share rounded as the
+		entry rounds it. A return moves its actual qty."""
+		precision = frappe.get_precision("Stock Entry Detail", "transfer_qty")
+		qty = 0.0
+		for d in self.wo_material_movements[item_code]:
+			if d.purpose == "Manufacture":
+				qty -= flt(qty_per_unit * flt(d.fg_completed_qty), precision)
+			elif d.is_return:
+				qty -= flt(d.qty)
+			else:
+				qty += flt(qty_per_unit * flt(d.fg_completed_qty), precision)
+
+		return qty
+
+	@cached_property
+	def wo_material_movements(self):
+		"""Each raw material's submitted transfers and Manufactures of the order, one per entry."""
+		ste = frappe.qb.DocType("Stock Entry")
+		detail = frappe.qb.DocType("Stock Entry Detail")
+		item_code = Coalesce(NullIf(detail.original_item, ""), detail.item_code)
+		rows = (
+			frappe.qb.from_(detail)
+			.join(ste)
+			.on(detail.parent == ste.name)
+			.select(
+				item_code.as_("item_code"),
+				ste.purpose,
+				ste.is_return,
+				ste.fg_completed_qty,
+				Sum(detail.transfer_qty).as_("qty"),
+			)
+			.where(
+				(ste.work_order == self.doc.work_order)
+				& (ste.docstatus == 1)
+				& ste.purpose.isin(["Material Transfer for Manufacture", "Manufacture"])
+				& (IfNull(detail.s_warehouse, "") != "")
+			)
+			.groupby(ste.name, ste.purpose, ste.is_return, ste.fg_completed_qty, item_code)
+		).run(as_dict=True)
+
+		movements = defaultdict(list)
+		for d in rows:
+			movements[d.item_code].append(d)
+
+		return movements
+
+	@property
+	def wo_done_qty(self):
+		"""Work Order qty produced or lost, this entry's included."""
+		wo = self.wo_doc
+		return flt(wo.produced_qty) + flt(wo.process_loss_qty) + flt(self.doc.fg_completed_qty)
+
+	@property
+	def uses_up_transferred_material(self):
+		"""The entry completes the Work Order with the last of the material transferred for it."""
+		wo = self.wo_doc
+		if not self.takes_running_total_share or wo.skip_transfer:
+			return False
+
+		precision = self.doc.precision("fg_completed_qty")
+		done_qty = flt(self.wo_done_qty, precision)
+		return flt(wo.qty, precision) <= done_qty <= flt(wo.material_transferred_for_manufacturing, precision)
 
 	def get_wo_raw_material_entry_qty(self, row, qty_per_unit=None):
 		"""This entry's own share of a Work Order raw material, rounded up for a whole number UOM."""
@@ -1624,10 +1708,10 @@ def _check_bom_component_qty(doc, bom_items, get_qty=None):
 			if flt(row.qty, precision) != flt(stock_qty, precision):
 				frappe.throw(
 					_(
-						"For the item {0}, the consumed quantity should be {1} according to the BOM {2}."
+						"For the item {0}, the consumed quantity should be {1} according to the BOM {2}. Click Get Items to fetch the quantities again."
 					).format(
 						bold(row.item_code),
-						flt(row.qty),
+						flt(row.qty, precision),
 						get_link_to_form("BOM", doc.bom_no),
 					),
 					title=_("Incorrect Component Quantity"),
